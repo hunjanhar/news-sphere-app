@@ -1,0 +1,20 @@
+FROM node:22-alpine
+
+RUN apk update && apk upgrade && \
+    npm install -g npm@latest
+
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN npm install --omit=dev
+RUN npm install 
+
+COPY . .
+
+RUN chown -R node:node /app
+USER node
+
+EXPOSE 5000
+
+CMD ["npm", "start"]

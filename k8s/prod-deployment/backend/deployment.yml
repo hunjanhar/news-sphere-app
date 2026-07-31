@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: news-sphere-backend-deployment
+  namespace: news-sphere-backend-ns
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app: news-sphere-backend
+  template:
+    metadata:
+      labels:
+        app: news-sphere-backend
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+      - name: news-sphere-backend
+        image: hunjanhar/news-sphere-backend:latest
+        securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        ports:
+        - containerPort: 5000
+        envFrom:
+        - secretRef:
+            name: news-sphere-backend-secret
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "300m"
+            memory: "256Mi"

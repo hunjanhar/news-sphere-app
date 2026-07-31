@@ -1,0 +1,11 @@
+email-config
+node_modules
+.env
+node_modules/
+k8s-deployment
+argocd-deployment
+scripts
+.DS_Store
+.env.configure.jenkins
+terraform/news-sphere-ec2
+terraform/news-sphere-ec2.pub

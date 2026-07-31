@@ -1,0 +1,23 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: news-sphere-argocd
+  namespace: argocd
+spec:
+  project: default
+  sources:
+    - repoURL: 'https://github.com/hunjanhar/news-sphere-app.git'
+      targetRevision: prod                                 
+      path: k8s/prod-deployment/backend
+    - repoURL: 'https://github.com/hunjanhar/news-sphere-app.git'
+      targetRevision: prod                                 
+      path: k8s/prod-deployment/frontend                  
+  destination:
+    server: 'https://kubernetes.default.svc'
+    namespace: news-sphere-ns
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

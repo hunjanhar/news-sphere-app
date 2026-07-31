@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: news-sphere-backend-service
+  namespace: news-sphere-backend-ns
+  labels:
+    app: news-sphere-backend
+spec:
+  selector:
+    app: news-sphere-backend
+  ports:
+  - name: http
+    port: 5000
+    targetPort: 5000
+  - name: metrics
+    port: 9113
+    targetPort: 5000

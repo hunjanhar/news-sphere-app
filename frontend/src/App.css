@@ -1,0 +1,32 @@
+.Toastify__toast {
+  background: #1E1E1E !important;
+  color: #FFFFFF !important;
+}
+
+.Toastify__progress-bar {
+  background: #FFD700 !important;
+  height: 3px !important;
+}
+
+.Toastify__close-button {
+  color: #FFFFFF !important;
+  opacity: 1 !important;
+}
+
+.Toastify__toast-icon svg {
+  fill: #FFD700 !important;
+}
+.Toastify__toast--success {
+  --toastify-icon-color-success: #FFFFFF !important;
+}
+
+.Toastify__toast-icon {
+  margin-right: 10px !important;
+}
+
+.Toastify__slide-enter {
+  animation-name: toastSlideIn !important;
+}
+.Toastify__slide-exit {
+  animation-name: toastSlideOut !important;
+}

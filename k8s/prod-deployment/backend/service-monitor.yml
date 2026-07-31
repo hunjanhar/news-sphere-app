@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: news-sphere-backend-service-monitor
+  namespace: news-sphere-backend-ns
+  labels:
+    release: prometheus-stack 
+spec:
+  selector:
+    matchLabels:
+      app: news-sphere-backend
+  endpoints:
+  - port: metrics
+    path: /metrics
+    interval: 15s

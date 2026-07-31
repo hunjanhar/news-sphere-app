@@ -1,0 +1,303 @@
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'IMAGE_TAG', defaultValue: 'latest', description: 'Docker image tag passed from CI')
+        string(name: 'APP_ENV', defaultValue: 'prod', description: 'Target environment')
+    }
+    
+    environment {
+        GITHUB_URL          = 'https://github.com/hunjanhar/news-sphere-app.git' 
+        BRANCH              = 'prod'
+        TARGET_NAMESPACE    = 'news-sphere-backend-ns'
+        DOCKER_REGISTRY     = 'docker.io'
+        FRONTEND_IMAGE_NAME = 'hunjanhar/news-sphere-frontend'
+        BACKEND_IMAGE_NAME  = 'hunjanhar/news-sphere-backend'
+        EMAIL_TO            = credentials('EMAIL')
+        IMAGE_TAG           = "${params.IMAGE_TAG}" 
+        APP_ENV             = "${params.APP_ENV}"
+
+        APP_PORT            = '5000'
+        NEWS_API_HEADLINES  = 'https://news.ok.surf/api/v1/news-feed'
+        NEWS_API_URL        = 'https://newsapi.org/v2/'
+        FRONTEND_URL        = 'http://news-sphere-frontend-service.news-sphere-frontend-ns.svc.cluster.local'
+        STANDARD_URL        = 'http://localhost'
+        SERVER_URL          =  credentials('server-url')
+        IP                  =  credentials('ip')
+    }
+
+    stages {
+        stage('Cleanup Workspace') {
+            steps {
+                echo 'Cleaning up previous workspace...'
+                cleanWs()
+            }
+        }
+
+        stage('Git Checkout Prod') {
+            steps {
+                library identifier: "local-shared-library@${env.BRANCH}", retriever: legacySCM(scm)
+                script {
+                    checkCode.checkoutCode(env.GITHUB_URL, env.BRANCH)
+                }
+            }
+        }
+
+        stage('Verify Images on Docker Hub') {
+            steps {
+                script {
+                    def imagesToCheck = [
+                        'Frontend': env.FRONTEND_IMAGE_NAME,
+                        'Backend' : env.BACKEND_IMAGE_NAME
+                    ]
+
+                    imagesToCheck.each { component, imageName ->
+                        echo "Checking validation status for ${component}..."
+                        
+                        def checkRegistry = sh(
+                            script: "docker manifest inspect ${env.DOCKER_REGISTRY}/${imageName}:${env.IMAGE_TAG} > /dev/null 2>&1 && echo 'FOUND' || echo 'MISSING'", 
+                            returnStdout: true
+                        ).trim()
+                        
+                        if (checkRegistry == "MISSING") {
+                            error "Failure: ${component} Docker image [${env.DOCKER_REGISTRY}/${imageName}:${env.IMAGE_TAG}] was not found on Docker Hub!"
+                        } else {
+                            echo "Success: ${component} Docker image verified on Docker Hub!"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Update & Validate K8s Manifest') {
+            steps {
+                echo "Updating deployment.yaml with image tag: ${env.IMAGE_TAG}"
+                sh "sed -i 's|hunjanhar/news-sphere-backend:.*|hunjanhar/news-sphere-backend:${IMAGE_TAG}|g' k8s/prod-deployment/backend/deployment.yml"
+                sh "sed -i 's|hunjanhar/news-sphere-frontend:.*|hunjanhar/news-sphere-frontend:${IMAGE_TAG}|g' k8s/prod-deployment/frontend/deployment.yml"
+                sh "sed -i 's|ip: .*|ip: ${env.IP}|g' k8s/prod-deployment/frontend/backend-alias.yml"
+                // sh "sed -i '' 's|hunjanhar/news-sphere-backend:.*|hunjanhar/news-sphere-backend:${IMAGE_TAG}|g' k8s/prod-deployment/backend/deployment.yml"
+                // sh "sed -i '' 's|hunjanhar/news-sphere-frontend:.*|hunjanhar/news-sphere-frontend:${IMAGE_TAG}|g' k8s/prod-deployment/frontend/deployment.yml"
+                echo "Validating Kubernetes Manifest..."
+                sh "kubectl kustomize k8s/prod-deployment/frontend/ | kubectl apply --dry-run=client -f -"
+                sh "kubectl kustomize k8s/prod-deployment/backend/ | kubectl apply --dry-run=client -f -"
+            }
+        }
+
+        stage('Manage Vault & K8s Secrets') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'vault-root-token', variable: 'VAULT_TOKEN'),
+                    string(credentialsId: 'mongo-url', variable: 'MONGO_URL'),
+                    string(credentialsId: 'redis-url', variable: 'REDIS_URL'),
+                    string(credentialsId: 'api-key', variable: 'NEWS_API_KEY'),
+                    string(credentialsId: 'secret-key', variable: 'SECRETKEY')
+                ]) {
+                    script {
+                        echo "Injecting dynamic environment credentials cleanly into Vault pod..."
+                        
+                        sh """
+                        # ADDED 'secret/' BACK TO THE START OF THE PATH HERE:
+                        kubectl exec -n vault vault-0 -- env VAULT_TOKEN='${VAULT_TOKEN}' vault kv put secret/production/news-sphere \
+                            PORT="${env.APP_PORT}" \
+                            MONGO_URL="${MONGO_URL}" \
+                            REDIS_URL="${REDIS_URL}" \
+                            NEWS_API_HEADLINES="${env.NEWS_API_HEADLINES}" \
+                            NEWS_API_URL="${env.NEWS_API_URL}" \
+                            FRONTEND_URL="${env.FRONTEND_URL}" \
+                            STANDARD_URL="${env.STANDARD_URL}" \
+                            SERVER_URL="${env.SERVER_URL}" \
+                            SECRETKEY="${SECRETKEY}" \
+                            NEWS_API_KEY="${NEWS_API_KEY}"
+                        """
+
+                        echo "Creating namespace and refreshing Kubernetes Vault Token secret..."
+                        sh """
+                            kubectl create namespace ${env.TARGET_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+                            kubectl delete secret vault-token -n ${env.TARGET_NAMESPACE} --ignore-not-found=true
+                            kubectl create secret generic vault-token \
+                                -n ${env.TARGET_NAMESPACE} \
+                                --from-literal=token='${VAULT_TOKEN}'
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Validate Environment') {
+            steps {
+                script {
+                    if (!params.IMAGE_TAG) {
+                        error "Pipeline halted: IMAGE_TAG parameter is completely empty."
+                    }
+                    echo "Deploying image tag: ${params.IMAGE_TAG} to ${params.APP_ENV}"
+                }
+            }
+        }
+
+        stage('Update Manifest & Git Push to Prod') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'github-token', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+                    script {
+                        sh '''
+                            git config user.name "Jenkins Agent"
+                            git config user.email "jenkins@local.internal"
+                            
+                            git add k8s/
+                            
+                            if [ -n "$(git status --porcelain)" ]; then
+                                echo "Changes detected. Committing updated manifests..."
+                                git commit -m "update deployment image tag to ${IMAGE_TAG}"
+                                git pull origin prod --rebase
+                                
+                                # Use the authenticated URL to push
+                                git push https://${GIT_TOKEN}@github.com/hunjanhar/the-daily-scribble-app.git prod
+                            else
+                                echo "No changes detected to commit."
+                            fi
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Apply ArgoCD Manifests') {
+            steps {
+                script {
+                    def appExists = sh(
+                        script: "kubectl get application news-sphere-argocd -n argocd --no-headers -o name || true",
+                        returnStdout: true
+                    ).trim()
+                    if (appExists != "") {
+                        echo "Skipping: ArgoCD application is already running. No changes applied."
+                    } else {
+                        echo "Applying ArgoCD application configurations..."
+                        sh "kubectl apply -f argocd-config/"
+                    }
+                }
+            }
+        }
+
+        stage('Sync & Check ArgoCD Status') {
+            steps {
+                script {
+                    echo "Triggering ArgoCD Sync via kubectl..."
+
+                    sh '''
+                        kubectl annotate application news-sphere-argocd -n argocd \
+                            argocd.argoproj.io/refresh=normal --overwrite
+
+                        kubectl wait --for=jsonpath='{.status.operationState.phase}'=Succeeded \
+                            application/news-sphere-argocd -n argocd --timeout=120s
+
+                        kubectl wait --for=jsonpath='{.status.health.status}'=Healthy \
+                            application/news-sphere-argocd -n argocd --timeout=120s
+                    '''
+                }
+            }
+        }
+
+        stage('Port Forwards') {
+            steps {
+                script {
+                    sh '''
+                        export JENKINS_NODE_COOKIE=dontKillMe
+                        export BUILD_ID=dontKillMe
+
+                        pkill -f "kubectl port-forward" || true
+                        mkdir -p /tmp/logs
+
+                        BUILD_ID=dontKillMe nohup kubectl port-forward svc/argocd-server 8085:443 -n argocd --address=0.0.0.0 > /tmp/logs/argocd.log 2>&1 &
+                        BUILD_ID=dontKillMe nohup kubectl port-forward svc/kube-prometheus-stack-grafana 3000:80 -n monitoring --address=0.0.0.0 > /tmp/logs/grafana.log 2>&1 &
+                        BUILD_ID=dontKillMe nohup kubectl port-forward svc/kube-prometheus-stack-prometheus 9090:9090 -n monitoring --address=0.0.0.0 > /tmp/logs/prometheus.log 2>&1 &
+
+                        kubectl rollout status deployment/news-sphere-backend-deployment -n news-sphere-backend-ns --timeout=60s
+                        kubectl rollout status deployment/news-sphere-frontend-deployment -n news-sphere-frontend-ns --timeout=60s
+
+                        BUILD_ID=dontKillMe nohup kubectl port-forward svc/ingress-nginx-controller 5000:80 -n ingress-nginx --address=0.0.0.0 > /tmp/logs/app.log 2>&1 &
+                        
+                        sleep 5
+                        pgrep -fl "kubectl port-forward" || echo "ERROR: No port-forward processes running!"
+                    '''
+                }
+            }
+        }
+
+        stage('OWASP ZAP DAST Scan') {
+            steps {
+                script {
+                    dastScan.dastsecurityscan(env.SERVER_URL)
+                }
+            }
+        }
+
+
+    }
+
+    post {
+        always {
+            cleanWs()
+            echo 'Pipeline execution finished.'
+        }
+        success {
+            mail to: "${env.EMAIL_TO}",
+                mimeType: 'text/html',
+                subject: "✅ SUCCESS: Pipeline Build #${env.BUILD_NUMBER} Deployed",
+                body: """
+                <!DOCTYPE html>
+                <html>
+                <body style="font-family: Arial, sans-serif; background-color: #f4f5f7; padding: 20px;">
+                    <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 8px; border: 1px solid #e1e4e8; overflow: hidden;">
+                        
+                        <div style="background-color: #28a745; color: #ffffff; padding: 20px; text-align: center;">
+                            <h2 style="margin: 0;">🚀 Deployment Successful!</h2>
+                        </div>
+                        
+                        <div style="padding: 24px;">
+                            <p style="font-size: 15px;">Build <b>#${env.BUILD_NUMBER}</b> was successfully pushed, secrets synced via Vault, and synchronized in ArgoCD.</p>
+                            
+                            <table style="width: 100%; margin: 15px 0; border-collapse: collapse;">
+                                <tr><td><b>Job Name:</b></td><td>${env.JOB_NAME}</td></tr>
+                                <tr><td><b>Image Tag:</b></td><td><code>${env.IMAGE_TAG ?: 'latest'}</code></td></tr>
+                            </table>
+                            
+                            <div style="margin-top: 25px; text-align: center; background: #f8f9fa; padding: 15px; border-radius: 6px;">
+                                <p style="margin-top:0; font-weight:bold; color: #555;">Quick Actions</p>
+                                <a href="${env.BUILD_URL}" style="background-color: #0066cc; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 4px; font-weight: bold; margin: 4px; display: inline-block;">🔍 Jenkins Build</a>
+                                <a href="${env.SERVER_URL}" style="background-color: #36506a; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 4px; font-weight: bold; margin: 4px; display: inline-block;">👾 Application</a>
+                            </div>
+                        </div>
+                    </div>
+                </body>
+                </html>
+                """
+        }
+        failure {
+            mail to: "${env.EMAIL_TO}",
+                mimeType: 'text/html',
+                subject: "🚨 FAILURE: Pipeline Build #${env.BUILD_NUMBER} Failed",
+                body: """
+                <!DOCTYPE html>
+                <html>
+                <body style="font-family: Arial, sans-serif; background-color: #f4f5f7; padding: 20px;">
+                    <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 8px; border: 1px solid #e1e4e8; overflow: hidden;">
+                        
+                        <div style="background-color: #d9534f; color: #ffffff; padding: 20px; text-align: center;">
+                            <h2 style="margin: 0;">💥 Pipeline Failed</h2>
+                        </div>
+                        
+                        <div style="padding: 24px;">
+                            <p style="font-size: 15px;">Build <b>#${env.BUILD_NUMBER}</b> encountered an error during deployment.</p>
+                            
+                            <div style="margin-top: 25px; text-align: center; background: #fff0f0; padding: 15px; border-radius: 6px; border: 1px solid #f5c6cb;">
+                                <p style="margin-top:0; font-weight:bold; color: #721c24;">Investigate & Fix</p>
+                                <a href="${env.BUILD_URL}console" style="background-color: #d9534f; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 4px; font-weight: bold; margin: 4px; display: inline-block;">📜 View Console Logs</a>
+                                <a href="${env.BUILD_URL}rebuild" style="background-color: #6c757d; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 4px; font-weight: bold; margin: 4px; display: inline-block;">🔄 Re-trigger Build</a>
+                            </div>
+                        </div>
+                    </div>
+                </body>
+                </html>
+                """
+        }
+    }
+}
